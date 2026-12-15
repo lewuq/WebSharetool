@@ -29,12 +29,26 @@ def launch():
             **background,
         )
         with child.stdout as pipe:
-            if pipe.readline().strip() == b"ready":
-                return 0
+            for line in pipe:
+                if line.strip() == b"ready":
+                    return 0
+                print(line.decode("utf-8", "replace").rstrip(), flush=True)
         return child.wait()
 
 
 announced = False
+
+
+def log_failure(message):
+    line = time.strftime("[%H:%M:%S] ") + message
+    print(line, file=sys.stderr, flush=True)
+    if not announced and sys.argv[1:] == ["--server"]:
+        try:
+            sys.stdout.buffer.write((line + "\n").encode("utf-8"))
+            sys.stdout.buffer.flush()
+        except OSError:
+            pass
+
 
 app = Flask(__name__)
 process = None
@@ -54,6 +68,8 @@ def stop(reason=""):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+    if reason:
+        log_failure(reason)
     process, url, error = None, "", reason
 
 
@@ -89,28 +105,41 @@ def probe(candidate):
         req = Request(candidate, headers={"Cache-Control": "no-cache", "Accept": "text/html"})
         with build_opener(LocalRedirects()).open(req, timeout=5) as response:
             response.read(1)
-            return 200 <= response.status < 300
+            return "" if 200 <= response.status < 300 else f"HTTP {response.status}"
     except HTTPError as exc:
-        exc.close()
-        return False
-    except (OSError, HTTPException, ValueError):
-        return False
+        with exc:
+            detail = f"HTTP {exc.code} {exc.reason}"
+            if exc.code == 530:
+                try:
+                    if b"1033" in exc.read(16384):
+                        detail += " / Cloudflare 1033：隧道尚未连接"
+                except (OSError, HTTPException):
+                    pass
+            elif exc.code == 502:
+                detail += "：请检查本地服务、端口和协议"
+            return detail
+    except (OSError, HTTPException, ValueError) as exc:
+        return f"{type(exc).__name__}: {exc}"
 
 
 def verify(child, candidate):
     global url, announced
-    successes = 0
+    successes = attempts = 0
     while True:
         with lock:
             if process is not child or child.poll() is not None:
                 return
-        successes = successes + 1 if probe(candidate) else 0
+        attempts += 1
+        failure = probe(candidate)
+        successes = 0 if failure else successes + 1
         with lock:
             if process is not child or child.poll() is not None:
                 return
             now = time.monotonic()
             if now >= deadline or now - started >= 90:
                 return
+            if failure:
+                log_failure(f"第 {attempts} 次公网验证失败，准备重试 | {failure}")
             if successes >= 2:
                 url = candidate
                 if not announced and sys.argv[1:] == ["--server"]:
@@ -128,7 +157,7 @@ def read_stream(child):
     with child.stdout as stream:
         for line in stream:
             if " ERR " in line:
-                print(line.rstrip(), file=sys.stderr, flush=True)
+                log_failure(line.rstrip())
             if not checking:
                 match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com\b", line)
                 if match:
@@ -188,6 +217,7 @@ def control(action):
                 raise ValueError
         except (TypeError, AttributeError, KeyError, ValueError, OverflowError):
             error = "请填写有效的 HTTP(S) 地址和正数时长"
+            log_failure(error)
             return state("error"), 400
         cmd = [str(executable()), "tunnel", "--no-autoupdate", "--protocol", "http2",
                "--metrics", "127.0.0.1:0", "--url", target]

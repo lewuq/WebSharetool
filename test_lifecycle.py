@@ -20,7 +20,7 @@ with patch.object(app, "executable", return_value="cloudflared"), patch.object(a
     child.poll.return_value = None
     child.stdout = io.StringIO("https://example.trycloudflare.com\n" + "logs\n" * 50000)
     assert post("start", hours=-1).status_code == 400
-    checks = [False, True, False, True, True]
+    checks = ["HTTP 530", "", "HTTP 502", "", ""]
     def check(candidate):
         assert not app.url
         return checks.pop(0)
