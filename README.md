@@ -1,8 +1,8 @@
 # WebShareTool
 
-通过 Cloudflare Tunnel 把本机网页临时分享给同事，对方用浏览器打开链接即可访问。
+🌐 通过 Cloudflare Tunnel 把本机网页临时分享给同事，对方用浏览器打开链接即可访问。
 
-**[下载 ZIP](https://github.com/lewuq/WebSharetool/archive/refs/heads/main.zip)**　·　[网页操作示意](#生成分享链接)　·　[常见问题](#常见问题)　·　[更新与技术说明](#更新与技术说明)
+**[📦 下载 ZIP](https://github.com/lewuq/WebSharetool/archive/refs/heads/main.zip)**　·　[🖥️ 网页操作示意](#生成分享链接)　·　[❓ 常见问题](#常见问题)　·　[🛠️ 更新与技术说明](#更新与技术说明)
 
 ## 快速启动
 
