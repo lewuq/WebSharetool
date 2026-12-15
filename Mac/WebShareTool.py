@@ -1,87 +1,159 @@
-import os
-import sys
-import platform
+import math
+import re
 import subprocess
 import threading
 import time
 import webbrowser
-import stat
-import signal
-from flask import Flask, request, jsonify, render_template_string
+from urllib.parse import urlsplit
 
-# ================= 配置 =================
+from flask import Flask, jsonify, render_template_string, request
+from werkzeug.serving import make_server
+from engine import executable
+
 app = Flask(__name__)
-PORT = 8888
-THEME_COLOR = "#8FC31F"
+process = None
+url = error = ""
+started = deadline = 0
+tabs = {}
+quit_at = time.monotonic() + 90
+lock = threading.RLock()
 
-# 全局变量
-tunnel_process = None
-current_url = ""
-last_heartbeat = time.time()  # 上次心跳时间
-monitor_active = True         # 监控开关
 
-# ================= 核心工具函数 =================
-def get_engine_path():
-    """获取 cloudflared 路径"""
-    base_path = os.path.dirname(os.path.abspath(__file__))
-    filename = "cloudflared.exe" if platform.system() == "Windows" else "cloudflared"
-    return os.path.join(base_path, filename)
-
-def ensure_permission(path):
-    """Mac/Linux 自动提权"""
-    if platform.system() in ["Darwin", "Linux"] and os.path.exists(path):
+def stop(reason=""):
+    global process, url, error
+    if process is not None and process.poll() is None:
+        process.terminate()
         try:
-            st = os.stat(path)
-            os.chmod(path, st.st_mode | stat.S_IEXEC)
-        except:
-            pass
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    process, url, error = None, "", reason
 
-def read_stream(process):
-    """读取 cloudflared 输出流"""
-    global current_url
-    while True:
-        if process.poll() is not None: break
+
+def monitor():
+    global quit_at
+    now = time.monotonic()
+    for tab, seen in list(tabs.items()):
+        if now - seen >= 120:
+            del tabs[tab]
+    if not tabs and now >= quit_at:
+        stop()
+        return True
+    if process is not None:
+        if process.poll() is not None:
+            stop(f"cloudflared 已退出（{process.returncode}），请检查网络或日志")
+        elif now >= deadline:
+            stop("分享已到期")
+        elif not url and now - started >= 90:
+            stop("获取链接超时，请检查网络后重试")
+    return False
+
+
+def read_stream(child):
+    global url
+    with child.stdout as stream:
+        for line in stream:
+            if " ERR " in line:
+                print(line.rstrip(), flush=True)
+            match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+            if match:
+                with lock:
+                    if process is child:
+                        url = match.group()
+
+
+@app.get("/")
+def index():
+    global quit_at
+    with lock:
+        quit_at = time.monotonic() + 15
+    return render_template_string(HTML_TEMPLATE, color="#8FC31F")
+
+
+def state(status="ok"):
+    return jsonify(status=status, running=process is not None, url=url, message=error)
+
+
+@app.get("/api/status")
+def status():
+    with lock:
+        return state()
+
+
+@app.post("/api/<action>")
+def control(action):
+    global started, deadline, process, error, quit_at
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(message="请求格式错误"), 400
+    tab = data.get("tab")
+    with lock:
+        if isinstance(tab, str) and tab:
+            if action == "close":
+                tabs.pop(tab, None)
+                if not tabs:
+                    quit_at = time.monotonic() + 5
+                return state()
+            tabs[tab] = time.monotonic()
+            quit_at = tabs[tab] + 120
+        if action == "heartbeat":
+            return state()
+        if action == "stop":
+            stop()
+            return state("stopped")
+        if action != "start":
+            return state("error"), 404
+        if process is not None:
+            return state("error"), 409
         try:
-            # 忽略读取错误（防止脚本退出时报错）
-            line = process.stderr.readline()
-            if not line: break
-            if ".trycloudflare.com" in line:
-                import re
-                match = re.search(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', line)
-                if match:
-                    current_url = match.group(0)
-                    break
-        except:
-            break
+            target = data["target"].strip()
+            parsed = urlsplit(target)
+            hours = float(data["hours"])
+            if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                    or parsed.port == 0 or not 0 < hours or not math.isfinite(hours * 3600)):
+                raise ValueError
+        except (TypeError, AttributeError, KeyError, ValueError, OverflowError):
+            error = "请填写有效的 HTTP(S) 地址和正数时长"
+            return state("error"), 400
+        cmd = [str(executable()), "tunnel", "--no-autoupdate", "--protocol", "http2",
+               "--metrics", "127.0.0.1:0", "--url", target]
+        try:
+            process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       encoding="utf-8", errors="replace")
+            started = time.monotonic()
+            deadline = started + hours * 3600
+            error = ""
+            threading.Thread(target=read_stream, args=(process,), daemon=True).start()
+        except (OSError, ValueError, RuntimeError) as exc:
+            stop(str(exc))
+            return state("error"), 500
+        return state("success")
 
-def kill_process_tree(pid):
-    """强力杀进程 (兼容所有平台)"""
-    try:
-        if platform.system() == "Windows":
-            # Windows: 使用 taskkill /F /T 强制杀死进程树
-            subprocess.call(['taskkill', '/F', '/T', '/PID', str(pid)], 
-                            creationflags=subprocess.CREATE_NO_WINDOW)
-        else:
-            # Mac/Linux: 杀掉进程组
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except Exception as e:
-        print(f"Kill error: {e}")
 
-def heartbeat_monitor():
-    """后台监控线程：如果网页关闭(无心跳)，则杀进程"""
-    global tunnel_process, current_url
-    print("启动心跳监控...")
-    while monitor_active:
-        time.sleep(2) # 每2秒检查一次
-        
-        # 只有在隧道开启时才检查心跳
-        if tunnel_process is not None:
-            # 如果超过 5 秒没收到心跳 (网页已关)
-            if time.time() - last_heartbeat > 600:
-                print("⚠️ 检测到网页关闭，自动停止分享...")
-                stop_tunnel_internal()
+def run():
+    import logging
+    import signal
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-# ================= 前端 HTML =================
+    def shutdown(*args):
+        raise SystemExit
+
+    signal.signal(signal.SIGTERM, shutdown)
+    with make_server("127.0.0.1", 8888, app, threaded=True) as server:
+        server.timeout = 0.5
+        threading.Thread(target=webbrowser.open, args=("http://127.0.0.1:8888",), daemon=True).start()
+        try:
+            while True:
+                server.handle_request()
+                with lock:
+                    if monitor():
+                        break
+        finally:
+            with lock:
+                stop()
+
+
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -135,86 +207,52 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let checkInterval;
-        let heartbeatInterval;
 
-        // 页面加载时启动心跳 (保留心跳以实现“关网页即停”)
-        window.onload = function() {
-            sendHeartbeat();
-            heartbeatInterval = setInterval(sendHeartbeat, 2000); // 每2秒发送一次心跳
-        };
+        const tab = crypto.randomUUID();
+        let pending = false;
+        let active = true;
+        window.addEventListener('pagehide', () => {
+            active = false;
+            navigator.sendBeacon('/api/close', new Blob([JSON.stringify({tab})],
+                {type: 'application/json'}));
+        });
+        window.addEventListener('pageshow', () => { active = true; sync(); });
+        setInterval(() => sync(), 2000);
 
-        // 心跳发送函数
-        async function sendHeartbeat() {
+        async function sync(action = 'heartbeat') {
+            if (!active || (pending && action === 'heartbeat')) return;
+            const token = pending = {};
+            const body = {tab};
+            if (action === 'start') {
+                body.target = document.getElementById('target').value;
+                body.hours = document.getElementById('hours').value;
+                toggleButtons(true);
+                updateStatus('waiting', '正在建立隧道...');
+            }
+            if (action === 'stop') updateStatus('waiting', '正在断开...');
             try {
-                await fetch('/api/heartbeat');
-            } catch(e) { console.log("Server disconnected"); }
-        }
-
-        async function startTunnel() {
-            const target = document.getElementById('target').value;
-            const hours = document.getElementById('hours').value;
-            
-            updateStatus('waiting', '⏳ 正在建立隧道...');
-            
-            try {
-                const res = await fetch('/api/start', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({target, hours})
+                const response = await fetch('/api/' + action, {
+                    method: 'POST', headers: {'Content-Type':'application/json'},
+                    body: JSON.stringify(body), signal: AbortSignal.timeout(15000)
                 });
-                const data = await res.json();
-                
-                if(data.status === 'success') {
-                    checkInterval = setInterval(checkUrl, 1000);
-                } else {
-                    updateStatus('error', '❌ ' + data.message);
-                }
+                const data = await response.json();
+                if (pending !== token) return;
+                const result = document.getElementById('urlResult');
+                if (result.value !== data.url) result.value = data.url || '';
+                result.style.display = data.url ? 'block' : 'none';
+                toggleButtons(data.running);
+                if (data.message) updateStatus('error', data.message);
+                else if (data.url) updateStatus('running', '✅ 运行中 | 链接已生成');
+                else if (data.running) updateStatus('waiting', '正在建立隧道...');
+                else updateStatus('ready', '服务已停止');
             } catch(e) {
-                updateStatus('error', '❌ 连接后台失败');
+                if (pending === token) updateStatus('error', '无法确认服务状态，正在重试');
+            } finally {
+                if (pending === token) pending = false;
             }
         }
-
-        async function checkUrl() {
-            try {
-                const res = await fetch('/api/status');
-                const data = await res.json();
-                
-                if(data.url) {
-                    clearInterval(checkInterval);
-                    document.getElementById('urlResult').value = data.url;
-                    document.getElementById('urlResult').style.display = 'block';
-                    updateStatus('running', '✅ 运行中 | 链接已生成');
-                    toggleButtons(true);
-                } else if (data.running === false) {
-                    // 如果后端已经停止了，前端也要停止
-                    resetUI();
-                }
-            } catch(e) {
-                resetUI();
-            }
-        }
-
-        async function stopTunnel() {
-            // 立即停止前端轮询，防止状态跳变
-            clearInterval(checkInterval);
-            updateStatus('waiting', '正在断开...');
-            
-            try {
-                await fetch('/api/stop', {method: 'POST'});
-                resetUI();
-            } catch(e) {
-                resetUI();
-            }
-        }
-
-        function resetUI() {
-            clearInterval(checkInterval);
-            document.getElementById('urlResult').style.display = 'none';
-            document.getElementById('urlResult').value = '';
-            toggleButtons(false);
-            updateStatus('ready', '⏹️ 服务已停止');
-        }
+        function startTunnel() { sync('start'); }
+        function stopTunnel() { sync('stop'); }
 
         function toggleButtons(isRunning) {
             document.getElementById('btnStart').style.display = isRunning ? 'none' : 'block';
@@ -233,107 +271,6 @@ HTML_TEMPLATE = """
 </html>
 """
 
-# ================= 路由逻辑 =================
-@app.route('/')
-def index():
-    # 访问主页时更新一次心跳
-    global last_heartbeat
-    last_heartbeat = time.time()
-    return render_template_string(HTML_TEMPLATE, color=THEME_COLOR)
 
-@app.route('/api/heartbeat')
-def api_heartbeat():
-    """前端定期调用此接口，证明网页还开着"""
-    global last_heartbeat
-    last_heartbeat = time.time()
-    return jsonify({"status": "alive"})
-
-@app.route('/api/start', methods=['POST'])
-def api_start():
-    global tunnel_process, current_url, last_heartbeat
-    data = request.json
-    target = data.get('target')
-    
-    # 立即更新心跳，防止误杀
-    last_heartbeat = time.time()
-    
-    exe_path = get_engine_path()
-    ensure_permission(exe_path)
-    
-    if not os.path.exists(exe_path):
-        return jsonify({"status": "error", "message": "找不到 cloudflared 文件"})
-    
-    # 如果已有进程，先杀掉
-    stop_tunnel_internal()
-    
-    current_url = ""
-    
-    import random
-    rand_port = random.randint(10000, 60000)
-    
-    creation_flags = 0
-    preexec = None
-    
-    if platform.system() == "Windows":
-        # 使用 CREATE_NO_WINDOW (0x08000000)
-        # 尝试通过 CREATE_NEW_PROCESS_GROUP (0x00000200) 让它在关闭终端时存活（视系统策略而定）
-        creation_flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        preexec = os.setsid
-        
-    cmd = [exe_path, "tunnel", "--protocol", "http2", "--url", target, "--metrics", f"localhost:{rand_port}"]
-    
-    try:
-        tunnel_process = subprocess.Popen(
-            cmd,
-            stderr=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            creationflags=creation_flags,
-            preexec_fn=preexec
-        )
-        threading.Thread(target=read_stream, args=(tunnel_process,), daemon=True).start()
-        return jsonify({"status": "success"})
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)})
-
-@app.route('/api/status')
-def api_status():
-    global tunnel_process
-    is_running = tunnel_process is not None and tunnel_process.poll() is None
-    if not is_running:
-        tunnel_process = None 
-    return jsonify({"running": is_running, "url": current_url})
-
-@app.route('/api/stop', methods=['POST'])
-def api_stop():
-    stop_tunnel_internal()
-    return jsonify({"status": "stopped"})
-
-def stop_tunnel_internal():
-    """内部停止函数"""
-    global tunnel_process, current_url
-    if tunnel_process:
-        print(f"Stopping tunnel PID: {tunnel_process.pid}")
-        kill_process_tree(tunnel_process.pid)
-        tunnel_process = None
-    current_url = ""
-
-def open_browser():
-    time.sleep(1.5)
-    webbrowser.open(f'http://localhost:{PORT}')
-
-if __name__ == '__main__':
-    # 启动自动打开浏览器
-    threading.Thread(target=open_browser).start()
-    
-    # 启动心跳监控线程 (保留此功能)
-    monitor_thread = threading.Thread(target=heartbeat_monitor, daemon=True)
-    monitor_thread.start()
-    
-    print(f"WebShareTool Web V3.1 is running on port {PORT}...")
-    try:
-        app.run(host='0.0.0.0', port=PORT, debug=False)
-    except:
-        pass
+if __name__ == "__main__":
+    run()
