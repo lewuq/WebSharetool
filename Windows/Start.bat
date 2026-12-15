@@ -33,7 +33,7 @@ if errorlevel 1 (
 
 echo ------------------------------------------
 echo 正在启动工具...
-echo 请在浏览器中生成链接，成功后本窗口会自动关闭。
+echo 请在浏览器中生成链接，公网访问验证通过后本窗口会自动关闭。
 echo http://127.0.0.1:8888/
 python WebShareTool.py --launch
 if errorlevel 1 (

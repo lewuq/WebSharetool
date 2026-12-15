@@ -20,7 +20,18 @@ with patch.object(app, "executable", return_value="cloudflared"), patch.object(a
     child.poll.return_value = None
     child.stdout = io.StringIO("https://example.trycloudflare.com\n" + "logs\n" * 50000)
     assert post("start", hours=-1).status_code == 400
-    assert post("start").json["running"]
+    checks = [False, True, False, True, True]
+    def check(candidate):
+        assert not app.url
+        return checks.pop(0)
+
+    with patch.object(app, "probe", side_effect=check), patch.object(app.time, "sleep"):
+        assert post("start").json["running"]
+        for name in ("read_stream", "verify"):
+            for thread in app.threading.enumerate():
+                if name in thread.name:
+                    thread.join(2)
+        assert not checks
     assert post("start").status_code == 409
     assert launch.call_count == 1
     for thread in app.threading.enumerate():

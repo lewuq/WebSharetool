@@ -7,6 +7,9 @@ import threading
 import time
 import webbrowser
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.error import HTTPError
+from http.client import HTTPException
 
 from flask import Flask, jsonify, render_template_string, request
 from werkzeug.serving import make_server
@@ -18,11 +21,13 @@ def executable():
 
 def launch():
     # The child owns the server. Only the first successful URL releases the launcher.
-    with executable().with_name("webshare.log").open("ab") as log:
+    background = ({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32"
+                  else {"start_new_session": True})
+    with Path(__file__).resolve().with_name("webshare.log").open("ab") as log:
         child = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--server"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            **background,
         )
         with child.stdout as pipe:
             if pipe.readline().strip() == b"ready":
@@ -68,27 +73,68 @@ def monitor():
         elif now >= deadline:
             stop("分享已到期")
         elif not url and now - started >= 90:
-            stop("获取链接超时，请检查网络后重试")
+            stop("公网验证超时，请检查本地服务和网络后重试")
     return False
 
 
-def read_stream(child):
+class LocalRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        before, after = urlsplit(req.full_url), urlsplit(newurl)
+        if (before.scheme, before.netloc) != (after.scheme, after.netloc):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def probe(candidate):
+    try:
+        req = Request(candidate, headers={"Cache-Control": "no-cache", "Accept": "text/html"})
+        with build_opener(LocalRedirects()).open(req, timeout=5) as response:
+            response.read(1)
+            return 200 <= response.status < 300
+    except HTTPError as exc:
+        exc.close()
+        return False
+    except (OSError, HTTPException, ValueError):
+        return False
+
+
+def verify(child, candidate):
     global url, announced
+    successes = 0
+    while True:
+        with lock:
+            if process is not child or child.poll() is not None:
+                return
+        successes = successes + 1 if probe(candidate) else 0
+        with lock:
+            if process is not child or child.poll() is not None:
+                return
+            now = time.monotonic()
+            if now >= deadline or now - started >= 90:
+                return
+            if successes >= 2:
+                url = candidate
+                if not announced and sys.argv[1:] == ["--server"]:
+                    announced = True
+                    try:
+                        print("ready", flush=True)
+                    except OSError:
+                        pass
+                return
+        time.sleep(1)
+
+
+def read_stream(child):
+    checking = False
     with child.stdout as stream:
         for line in stream:
             if " ERR " in line:
                 print(line.rstrip(), file=sys.stderr, flush=True)
-            match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-            if match:
-                with lock:
-                    if process is child:
-                        url = match.group()
-                        if not announced and sys.argv[1:] == ["--server"]:
-                            announced = True
-                            try:
-                                print("ready", flush=True)
-                            except OSError:
-                                pass
+            if not checking:
+                match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com\b", line)
+                if match:
+                    checking = True
+                    threading.Thread(target=verify, args=(child, match.group()), daemon=True).start()
 
 
 @app.get("/")
@@ -149,7 +195,7 @@ def control(action):
         try:
             process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        encoding="utf-8", errors="replace",
-                                       creationflags=subprocess.CREATE_NO_WINDOW)
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             started = time.monotonic()
             deadline = started + hours * 3600
             error = ""
@@ -256,7 +302,7 @@ HTML_TEMPLATE = """
                 body.target = document.getElementById('target').value;
                 body.hours = document.getElementById('hours').value;
                 toggleButtons(true);
-                updateStatus('waiting', '正在建立隧道...');
+                updateStatus('waiting', '正在建立隧道并验证公网访问...');
             }
             if (action === 'stop') updateStatus('waiting', '正在断开...');
             try {
@@ -271,8 +317,8 @@ HTML_TEMPLATE = """
                 result.style.display = data.url ? 'block' : 'none';
                 toggleButtons(data.running);
                 if (data.message) updateStatus('error', data.message);
-                else if (data.url) updateStatus('running', '✅ 运行中 | 链接已生成');
-                else if (data.running) updateStatus('waiting', '正在建立隧道...');
+                else if (data.url) updateStatus('running', '✅ 运行中 | 公网访问已验证');
+                else if (data.running) updateStatus('waiting', '正在建立隧道并验证公网访问...');
                 else updateStatus('ready', '服务已停止');
             } catch(e) {
                 if (pending === token) updateStatus('error', '无法确认服务状态，正在重试');

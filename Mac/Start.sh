@@ -11,11 +11,5 @@ if ! .venv/bin/python -c 'import flask' 2>/dev/null; then
 fi
 .venv/bin/python engine.py "$@"
 umask 077
-nohup .venv/bin/python WebShareTool.py </dev/null >webshare.log 2>&1 &
-pid=$!
-sleep 1
-if ! kill -0 "$pid" 2>/dev/null; then
-    cat webshare.log >&2
-    exit 1
-fi
-echo "控制页 http://127.0.0.1:8888 （可关闭终端）"
+echo "控制页 http://127.0.0.1:8888/，公网访问验证通过后启动程序自动退出。"
+exec .venv/bin/python WebShareTool.py --launch
