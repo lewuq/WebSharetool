@@ -1,55 +1,65 @@
-# WebShareTool
+<h1 align="center"><img src="docs/hero.svg" width="100%" alt="WebShareTool · 把本地网页，分享给远方的同事。支持 Windows、macOS 和 Linux"></h1>
 
-🌐 通过 Cloudflare Tunnel 把本机网页临时分享给同事，对方用浏览器打开链接即可访问。
+<p align="center">
+  你在电脑上跑网页，WebShareTool 通过 Cloudflare Tunnel 生成临时链接。<br>
+  <strong>同事点开就能看，无需安装软件，也不用连同一个 Wi-Fi。</strong>
+</p>
 
-**[📦 下载 ZIP](https://github.com/lewuq/WebSharetool/archive/refs/heads/main.zip)**　·　[🖥️ 网页操作示意](#生成分享链接)　·　[❓ 常见问题](#常见问题)　·　[🛠️ 更新与技术说明](#更新与技术说明)
+<p align="center">
+  <a href="https://github.com/lewuq/WebSharetool/archive/refs/heads/main.zip"><img src="docs/download.svg" width="212" alt="下载 WebShareTool ZIP"></a>
+</p>
+
+<p align="center">
+  <a href="#快速启动">🚀 快速启动</a>　 ·　 <a href="#生成分享链接">🖥️ 网页演示</a>　 ·　 <a href="#常见问题">💬 常见问题</a>　 ·　 <a href="#更新与技术说明">🛠️ 更新指南</a>
+</p>
 
 ## 快速启动
 
-先确认电脑已安装 [Python 3.9 或更高版本](https://www.python.org/downloads/)，并在浏览器里打开要分享的本地网页，例如 `http://localhost:3000`。
+假设你刚改好一个页面，想请同事看一眼。先在自己的浏览器里打开它，比如 `http://localhost:3000`。能看到页面，就可以开始了。
 
-下载并解压 ZIP，在能看到 `Windows`、`Mac`、`Linux` 三个文件夹的目录打开终端。**只运行自己系统对应的命令**，首次启动需要联网安装依赖。
+准备好 [Python 3.9+](https://www.python.org/downloads/)，[下载 ZIP](https://github.com/lewuq/WebSharetool/archive/refs/heads/main.zip) 并解压。在能看到三个系统文件夹的目录打开终端，**复制对应系统的命令**。首次启动会联网安装依赖。
 
-### Windows
-
-直接双击 `Windows` 文件夹里的 **Start.bat**，或在 PowerShell 中运行以下命令。
+**Windows**　直接双击 `Windows` 文件夹里的 `Start.bat`，也可以用 PowerShell。
 
 ```powershell
 .\Windows\Start.bat
 ```
 
-### macOS
+**macOS**　Apple Silicon 和 Intel 通用
 
 ```sh
 sh Mac/Start.sh
 ```
 
-### Linux
+**Linux**　支持 x86_64 和 ARM64
 
 ```sh
 sh Linux/Start.sh
 ```
 
-启动后会自动打开 **[本机控制页](http://127.0.0.1:8888/)**。如果浏览器没有弹出，请在 90 秒内点击这个链接。
+浏览器会自动打开控制页。如果没有弹出，请在 90 秒内打开 [127.0.0.1:8888](http://127.0.0.1:8888/)。
 
 ## 生成分享链接
 
-![网页操作示意。左侧填写本地地址和分享时长，右侧在公网验证通过后复制蓝色框中的链接。](docs/web-control.png)
+**想让同事预览半小时？** 把本地网页地址粘贴到第一栏，第二栏填 `0.5`，点击 **立即生成分享链接**。
 
-1. **填地址**　粘贴刚才在本机打开的网页地址，保留 `http://` 或 `https://` 和实际端口号。
-2. **设时长**　单位为小时。例如输入 `0.5` 分享 30 分钟，输入 `2` 分享两小时。
-3. **生成链接**　点击 **立即生成分享链接**，等待出现「公网访问已验证」。此时启动窗口会关闭，已有终端会返回命令提示符。
-4. **复制发送**　点击蓝色链接框全选，按 `Ctrl+C`（Mac 用 `⌘C`），把自己的 `trycloudflare.com` 链接发给同事。图中链接仅作示例。
+![左侧设置本地地址和半小时有效期，右侧验证通过后可点击蓝色框复制链接](docs/web-control.png)
 
-> **仅限公司内部分享。** 拿到公网链接的人都可能访问对应服务。请勿分享敏感内容、管理后台或本机控制页。
+看到 **公网访问已验证**，点击蓝色框全选链接，用 `Ctrl + C` 或 `⌘ + C` 复制，发给同事。图中的链接仅作示例。
+
+> [!TIP]
+> 验证通过后，启动窗口会关闭，已有终端会返回命令提示符。分享还在继续，记得让本地服务保持运行，并留一个控制页标签。
+
+> [!IMPORTANT]
+> **仅限公司内部分享。** 拿到链接的人都可能访问这个服务。请勿分享敏感内容、管理后台或工具自身的控制页。
 
 ## 停止分享
 
-分享期间，请保持本地网页服务运行，并保留至少一个控制页标签。
-
-- **立即断开**　点击 **停止分享**。控制页会保留，可以再次生成链接。
-- **退出工具**　关闭最后一个控制页标签。后台收到关闭通知后会等待 5 秒再退出，方便刷新页面。
-- **到期停止**　达到设定时长后，公网链接自动失效。
+| 想做什么 | 怎么操作 |
+| --- | --- |
+| 结束这次预览 | 点击 **停止分享**，链接立即断开，控制页留着下次用。 |
+| 结束分享并退出工具 | 关闭最后一个控制页标签，后台收到通知后等待 5 秒退出。 |
+| 让链接自动到期 | 保持服务和控制页开启，到设定时间后链接自动失效。 |
 
 ## 常见问题
 
