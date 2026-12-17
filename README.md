@@ -92,6 +92,19 @@ sudo apt install python3 python3-venv
 </details>
 
 <details>
+<summary>为什么会被限流（HTTP 429 / Cloudflare 1015）？</summary>
+
+如果 `webshare.log` 在创建临时隧道时出现 `Error unmarshaling QuickTunnel response: error code: 1015`，说明 **Cloudflare 暂时限制了创建请求**。单凭“cloudflared 已退出（1）”无法判断是否限流。
+
+每次重新生成链接，工具都会向 Cloudflare 申请一个新的临时隧道。短时间内反复停止、重新生成，或断线后频繁重试，都可能触发限流。本地控制页的心跳和公网链接验证不会申请新隧道。
+
+即使你只点了一次，也可能遇到限流。公司网络或代理节点可能让多人共用一个公网出口 IP。如果这条限流规则按 IP 计数，多人的请求就可能累计。仅凭 1015 无法确认具体计数规则或触发阈值。
+
+**先暂停重试。** 如果响应中有 `Retry-After`，请按提示等待。否则稍后再试，避免连续点击。已有链接仍能访问时，直接复用即可。详见 [Cloudflare 官方限流说明](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1015/)。
+
+</details>
+
+<details>
 <summary>为什么控制页还在，分享却停止了？</summary>
 
 检查分享是否已到期、电脑是否休眠或网络是否中断。浏览器冻结后台标签时，控制页可能无法发送心跳。后台连续 120 秒收不到任何控制页的心跳就会退出。重新启动后，请把新链接发给同事。
