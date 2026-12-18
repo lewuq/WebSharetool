@@ -1,4 +1,6 @@
 import sys
+import tempfile
+from collections import deque
 from pathlib import Path
 import math
 import re
@@ -23,34 +25,36 @@ def launch():
     # The child owns the server. Only the first successful URL releases the launcher.
     background = ({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32"
                   else {"start_new_session": True})
-    with Path(__file__).resolve().with_name("webshare.log").open("ab") as log:
-        child = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--server"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log,
-            **background,
-        )
-        with child.stdout as pipe:
-            for line in pipe:
-                if line.strip() == b"ready":
+    log_path = Path(__file__).resolve().with_name("webshare.log")
+    # Keep the server's output independent of the terminal after launch.
+    with tempfile.TemporaryDirectory() as directory, log_path.open("ab") as log:
+        ready = Path(directory, "ready")
+        with log_path.open("rb") as reader:
+            reader.seek(0, 2)
+            child = subprocess.Popen(
+                [sys.executable, "-u", "-X", "utf8", str(Path(__file__).resolve()),
+                 "--server", str(ready)],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                **background,
+            )
+            while True:
+                status = child.poll()
+                for line in reader:
+                    print(line.decode("utf-8", "replace").rstrip(), flush=True)
+                if status is not None:
+                    print(f"公网验证未完成，后台已退出（{status}）。日志：{log_path}", flush=True)
+                    return 1
+                if ready.exists():
+                    print("公网访问已验证，分享正在后台运行。", flush=True)
                     return 0
-                print(line.decode("utf-8", "replace").rstrip(), flush=True)
-        return child.wait()
-
-
-announced = False
+                time.sleep(0.2)
 
 
 def log_failure(message):
-    line = time.strftime("[%H:%M:%S] ") + message
-    print(line, file=sys.stderr, flush=True)
-    if not announced and sys.argv[1:] == ["--server"]:
-        try:
-            sys.stdout.buffer.write((line + "\n").encode("utf-8"))
-            sys.stdout.buffer.flush()
-        except OSError:
-            pass
+    print(time.strftime("[%H:%M:%S] ") + message, file=sys.stderr, flush=True)
 
 
+ready_file = Path(sys.argv[2]) if len(sys.argv) == 3 and sys.argv[1] == "--server" else None
 app = Flask(__name__)
 process = None
 url = error = ""
@@ -85,7 +89,14 @@ def monitor():
         return True
     if process is not None:
         if process.poll() is not None:
-            stop(f"cloudflared 已退出（{process.returncode}），请检查网络或日志")
+            # Drain the final diagnostics before reporting an early exit.
+            process.reader.join(timeout=1)
+            tail = list(process.diagnostics)
+            if any(re.search(r"\b(1015|429)\b", line) for line in tail):
+                reason = "Cloudflare 限流（429 / 1015），请稍后重试，避免频繁创建链接"
+            else:
+                reason = tail[-1][:400] if tail else "未收到错误详情，请检查 webshare.log"
+            stop(f"cloudflared 已退出（{process.returncode}） | {reason}")
         elif now >= deadline:
             stop("分享已到期")
         elif not url and now - started >= 90:
@@ -124,7 +135,7 @@ def probe(candidate):
 
 
 def verify(child, candidate):
-    global url, announced
+    global url, ready_file
     successes = attempts = 0
     while True:
         with lock:
@@ -143,12 +154,12 @@ def verify(child, candidate):
                 log_failure(f"第 {attempts} 次公网验证失败，准备重试 | {failure}")
             if successes >= 2:
                 url = candidate
-                if not announced and sys.argv[1:] == ["--server"]:
-                    announced = True
+                if ready_file is not None:
                     try:
-                        print("ready", flush=True)
-                    except OSError:
-                        pass
+                        ready_file.touch()
+                    except OSError as exc:
+                        log_failure(f"无法通知启动窗口：{exc}")
+                    ready_file = None
                 return
         time.sleep(1)
 
@@ -157,8 +168,11 @@ def read_stream(child):
     checking = False
     with child.stdout as stream:
         for line in stream:
-            if " ERR " in line:
-                log_failure(line.rstrip())
+            detail = re.sub(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com\b",
+                            "[临时链接]", line.strip())
+            if detail and detail != "[临时链接]" and " INF " not in line and " DBG " not in line:
+                child.diagnostics.append(detail)
+                log_failure(detail)
             if not checking:
                 match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com\b", line)
                 if match:
@@ -229,7 +243,9 @@ def control(action):
             started = time.monotonic()
             deadline = started + hours * 3600
             error = ""
-            threading.Thread(target=read_stream, args=(process,), daemon=True).start()
+            process.diagnostics = deque(maxlen=12)
+            process.reader = threading.Thread(target=read_stream, args=(process,), daemon=True)
+            process.reader.start()
         except (OSError, ValueError, RuntimeError) as exc:
             stop(str(exc))
             return state("error"), 500
@@ -379,5 +395,6 @@ HTML_TEMPLATE = """
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--launch"]:
+        sys.stdout.reconfigure(errors="replace")
         sys.exit(launch())
     run()

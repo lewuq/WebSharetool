@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0" || exit /b 1
+cd /d "%~dp0" || (pause & exit /b 1)
 title SeeedShareTool Launcher
 echo 正在检查系统环境...
 
@@ -36,8 +36,8 @@ echo 正在启动工具...
 echo 请在浏览器中生成链接，公网访问验证通过后本窗口会自动关闭。
 echo http://127.0.0.1:8888/
 python WebShareTool.py --launch
-if errorlevel 1 (
-    echo 启动失败，请检查 webshare.log 和 8888 端口。
+if not "%errorlevel%"=="0" (
+    echo 启动未完成，请查看上方错误或 webshare.log。
     pause
     exit /b 1
 )

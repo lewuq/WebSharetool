@@ -18,7 +18,7 @@ with patch.object(app, "executable", return_value="cloudflared"), patch.object(a
     now.return_value = 100
     child = launch.return_value
     child.poll.return_value = None
-    child.stdout = io.StringIO("https://example.trycloudflare.com\n" + "logs\n" * 50000)
+    child.stdout = io.StringIO("https://example.trycloudflare.com\n" + " INF logs\n" * 50000)
     assert post("start", hours=-1).status_code == 400
     checks = ["HTTP 530", "", "HTTP 502", "", ""]
     def check(candidate):
@@ -50,6 +50,15 @@ with patch.object(app, "executable", return_value="cloudflared"), patch.object(a
     assert not app.monitor()
     assert not post("stop", "c").json["running"]
     child.terminate.assert_called_once()
+    for msg, expected in (("Error unmarshaling QuickTunnel response: error code: 1015", "限流"),
+                          ("failed to connect: connection refused", "connection refused")):
+        child.stdout = io.StringIO(msg + "\n")
+        child.returncode = 1
+        assert post("start", "c").json["running"]
+        child.poll.return_value = 1
+        assert not app.monitor()
+        assert expected in post("heartbeat", "c").json["message"]
+        child.poll.return_value = None
     for reason in ("expiry", "timeout", "exit", "close", "lost"):
         child.stdout = io.StringIO("")
         post("start", "c", 0.001 if reason == "expiry" else 1)
